@@ -40,8 +40,121 @@ struct VDAgentWayland {
     struct wl_output     *output;
     struct ext_data_control_manager_v1 *data_control;
 
+    /* Output geometry. `width`/`height` are the values most recently sent
+     * to the daemon; `pending_*` are staged from wl_output Mode events and
+     * committed on Done. */
+    int32_t width;
+    int32_t height;
+    int32_t pending_width;
+    int32_t pending_height;
+
     GIOChannel *channel;
     guint       watch_id;
+};
+
+static void send_resolution(VDAgentWayland *w);
+
+/* ------------------------------------------------------------------ */
+/* wl_output: track current mode, report to spice-vdagentd             */
+/* ------------------------------------------------------------------ */
+
+static void send_resolution(VDAgentWayland *w)
+{
+    struct vdagentd_guest_xorg_resolution res = {
+        .width      = w->width,
+        .height     = w->height,
+        .x          = 0,
+        .y          = 0,
+        .display_id = 0,
+    };
+    udscs_write(w->vdagentd, VDAGENTD_GUEST_XORG_RESOLUTION,
+                w->width, w->height,
+                (uint8_t *)&res, sizeof(res));
+    if (w->debug)
+        syslog(LOG_DEBUG, "wayland: reported resolution %dx%d",
+               w->width, w->height);
+}
+
+static void output_geometry(void *data, struct wl_output *output,
+                            int32_t x, int32_t y, int32_t physical_width,
+                            int32_t physical_height, int32_t subpixel,
+                            const char *make, const char *model, int32_t transform)
+{
+    (void)data;
+    (void)output;
+    (void)x;
+    (void)y;
+    (void)physical_width;
+    (void)physical_height;
+    (void)subpixel;
+    (void)make;
+    (void)model;
+    (void)transform;
+}
+
+static void output_mode(void *data, struct wl_output *output, uint32_t flags,
+                        int32_t width, int32_t height, int32_t refresh)
+{
+    VDAgentWayland *w = data;
+
+    (void)output;
+    (void)refresh;
+
+    /* Compositors enumerate every supported mode at startup and tag the
+     * active one with WL_OUTPUT_MODE_CURRENT. We only care about that one. */
+    if (!(flags & WL_OUTPUT_MODE_CURRENT))
+        return;
+
+    w->pending_width  = width;
+    w->pending_height = height;
+}
+
+static void output_done(void *data, struct wl_output *output)
+{
+    VDAgentWayland *w = data;
+
+    (void)output;
+
+    if (w->pending_width <= 0 || w->pending_height <= 0)
+        return;
+    if (w->pending_width == w->width && w->pending_height == w->height)
+        return;
+
+    w->width  = w->pending_width;
+    w->height = w->pending_height;
+    syslog(LOG_INFO, "wayland: output is now %dx%d", w->width, w->height);
+    send_resolution(w);
+}
+
+static void output_scale(void *data, struct wl_output *output, int32_t factor)
+{
+    (void)data;
+    (void)output;
+    (void)factor;
+}
+
+static void output_name(void *data, struct wl_output *output, const char *name)
+{
+    (void)data;
+    (void)output;
+    (void)name;
+}
+
+static void output_description(void *data, struct wl_output *output,
+                               const char *description)
+{
+    (void)data;
+    (void)output;
+    (void)description;
+}
+
+static const struct wl_output_listener output_listener = {
+    .geometry    = output_geometry,
+    .mode        = output_mode,
+    .done        = output_done,
+    .scale       = output_scale,
+    .name        = output_name,
+    .description = output_description,
 };
 
 /* ------------------------------------------------------------------ */
@@ -59,8 +172,12 @@ static void registry_global(void *data, struct wl_registry *registry,
         if (w->debug)
             syslog(LOG_DEBUG, "wayland: bound %s v%u", interface, version);
     } else if (strcmp(interface, wl_output_interface.name) == 0 && w->output == NULL) {
+        /* Bind v2 if available — gives the `done` event we use to commit
+         * pending mode updates atomically. v1 also works (mode events fire,
+         * just no explicit done barrier). */
         w->output = wl_registry_bind(registry, name, &wl_output_interface,
                                      MIN(version, 2));
+        wl_output_add_listener(w->output, &output_listener, w);
         if (w->debug)
             syslog(LOG_DEBUG, "wayland: bound %s v%u", interface, version);
     } else if (strcmp(interface, ext_data_control_manager_v1_interface.name) == 0
@@ -163,6 +280,13 @@ VDAgentWayland *vdagent_wayland_create(UdscsConnection *vdagentd, int debug)
     }
     if (w->output == NULL) {
         syslog(LOG_WARNING, "wayland: compositor advertised no wl_output");
+    } else {
+        /* Second roundtrip — wl_output Mode/Geometry/Done arrive after the
+         * registry advertisement we processed above. */
+        if (wl_display_roundtrip(w->display) < 0) {
+            syslog(LOG_ERR, "wayland: output roundtrip failed");
+            goto err;
+        }
     }
 
     /* Hand the display fd to the GMainLoop so events drain in the same

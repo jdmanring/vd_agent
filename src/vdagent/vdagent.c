@@ -163,9 +163,19 @@ static gboolean vdagent_init_file_xfer(VDAgent *agent)
         return FALSE;
     }
 
-    open_dir = fx_open_dir == -1 ?
-               !agent_has_icons_on_desktop(agent) :
-               fx_open_dir;
+    if (fx_open_dir != -1) {
+        open_dir = fx_open_dir;
+#ifdef WITH_WAYLAND
+    } else if (agent->wayland != NULL) {
+        /* On Wayland sessions xdg-open's handler for inode/directory is
+         * unpredictable (file manager, terminal file browser, ...), so
+         * don't open the directory unless the user explicitly opted in
+         * with --file-xfer-open-dir=1. */
+        open_dir = FALSE;
+#endif
+    } else {
+        open_dir = !agent_has_icons_on_desktop(agent);
+    }
 
     agent->xfers = vdagent_file_xfers_create(agent->conn, xfer_dir,
                                              open_dir, debug);

@@ -22,7 +22,9 @@ src_spice_vdagent_CFLAGS =			\
 	$(GIO2_CFLAGS)				\
 	$(GTK_CFLAGS)				\
 	$(ALSA_CFLAGS)				\
+	$(WAYLAND_CLIENT_CFLAGS)		\
 	-I$(srcdir)/src				\
+	-I$(builddir)/src/vdagent/wayland	\
 	-DUDSCS_NO_SERVER			\
 	$(NULL)
 
@@ -33,6 +35,7 @@ src_spice_vdagent_LDADD =			\
 	$(GIO2_LIBS)				\
 	$(GTK_LIBS)				\
 	$(ALSA_LIBS)				\
+	$(WAYLAND_CLIENT_LIBS)			\
 	$(NULL)
 
 src_spice_vdagent_SOURCES =			\
@@ -57,6 +60,30 @@ src_spice_vdagent_SOURCES =			\
 	src/vdagent/x11.h			\
 	src/vdagent/vdagent.c			\
 	$(NULL)
+
+if WITH_WAYLAND
+EXT_DATA_CONTROL_XML = $(WAYLAND_PROTOCOLS_DIR)/staging/ext-data-control/ext-data-control-v1.xml
+
+BUILT_SOURCES =						\
+	src/vdagent/wayland/ext-data-control-v1-protocol.h	\
+	src/vdagent/wayland/ext-data-control-v1-protocol.c	\
+	$(NULL)
+
+CLEANFILES = $(BUILT_SOURCES)
+
+src/vdagent/wayland/ext-data-control-v1-protocol.h: $(EXT_DATA_CONTROL_XML)
+	$(AM_V_GEN)$(MKDIR_P) $(@D) && $(WAYLAND_SCANNER) client-header $< $@
+
+src/vdagent/wayland/ext-data-control-v1-protocol.c: $(EXT_DATA_CONTROL_XML)
+	$(AM_V_GEN)$(MKDIR_P) $(@D) && $(WAYLAND_SCANNER) private-code $< $@
+
+src_spice_vdagent_SOURCES +=				\
+	src/vdagent/wayland/wayland.c			\
+	src/vdagent/wayland/wayland.h			\
+	src/vdagent/wayland/ext-data-control-v1-protocol.c	\
+	src/vdagent/wayland/ext-data-control-v1-protocol.h	\
+	$(NULL)
+endif
 
 tests_test_file_xfers_CFLAGS =			\
 	$(SPICE_CFLAGS)				\

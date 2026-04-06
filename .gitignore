@@ -12,6 +12,8 @@ tests/test-*.log
 tests/test-*.trs
 tests/test-file-xfers
 tests/test-device-info
+src/vdagent/wayland/ext-data-control-v1-protocol.c
+src/vdagent/wayland/ext-data-control-v1-protocol.h
 config.log
 config.status
 aclocal.m4

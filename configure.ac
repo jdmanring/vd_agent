@@ -119,6 +119,32 @@ AC_ARG_ENABLE([static-uinput],
               [enable_static_uinput="$enableval"],
               [enable_static_uinput="no"])
 
+AC_ARG_WITH([wayland],
+            [AS_HELP_STRING(
+               [--with-wayland=@<:@auto/yes/no@:>@],
+               [Build native Wayland backend @<:@default=auto@:>@])],
+            [],
+            [with_wayland="auto"])
+wayland_requested=$with_wayland
+if test "x$with_wayland" != "xno"; then
+    PKG_CHECK_MODULES([WAYLAND_CLIENT],
+                      [wayland-client >= 1.20 wayland-protocols >= 1.39],
+                      [], [with_wayland="no"])
+    if test "x$with_wayland" != "xno"; then
+        AC_PATH_PROG([WAYLAND_SCANNER], [wayland-scanner])
+        test -z "$WAYLAND_SCANNER" && with_wayland="no"
+    fi
+    AS_IF([test "x$with_wayland" = "xno" && test "x$wayland_requested" = "xyes"],
+          [AC_MSG_ERROR([Wayland backend requested but wayland-client/wayland-protocols/wayland-scanner not available])])
+    if test "x$with_wayland" != "xno"; then
+        AC_DEFINE([WITH_WAYLAND], [1], [If defined, build the native Wayland backend])
+        WAYLAND_PROTOCOLS_DIR=`$PKG_CONFIG --variable=pkgdatadir wayland-protocols`
+        AC_SUBST([WAYLAND_PROTOCOLS_DIR])
+        with_wayland="yes"
+    fi
+fi
+AM_CONDITIONAL([WITH_WAYLAND], [test "x$with_wayland" = "xyes"])
+
 PKG_CHECK_MODULES([GIO2], [gio-unix-2.0 >= 2.50])
 PKG_CHECK_MODULES(X, [xfixes xrandr >= 1.3 xinerama x11])
 PKG_CHECK_MODULES(SPICE, [spice-protocol >= 0.14.3])
@@ -249,6 +275,7 @@ AC_MSG_NOTICE([
         udevdir:                  ${udevdir}
 
         use GTK+:                 ${with_gtk}
+        wayland backend:          ${with_wayland}
 
         Now type 'make' to build $PACKAGE
 

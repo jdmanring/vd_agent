@@ -36,6 +36,13 @@
 #include "vdagentd-proto.h"
 #include "wayland.h"
 
+/* Defensive caps on payloads we read from external boundaries (daemon socket
+ * and compositor pipe). They are far above any realistic clipboard payload
+ * but small enough to bound memory and CPU if a buggy or malicious peer
+ * sends an absurd value. */
+#define MAX_CLIPBOARD_TYPES  32
+#define MAX_CLIPBOARD_BYTES  (64 * 1024 * 1024)
+
 /* mime ↔ SPICE clipboard type mapping. Mirrors the table in clipboard.c so
  * the two backends advertise/accept the same set. The first entry for any
  * given SPICE type is the "canonical" mime — it's what we ask the source
@@ -74,6 +81,16 @@ static const gchar *canonical_mime_for_type(guint32 type, GPtrArray *mimes)
     return NULL;
 }
 
+/* Inverse lookup: SPICE type for a given mime, or VD_AGENT_CLIPBOARD_NONE. */
+static guint32 spice_type_for_mime(const gchar *mime)
+{
+    for (gsize i = 0; i < G_N_ELEMENTS(mime2type); i++) {
+        if (!g_ascii_strcasecmp(mime, mime2type[i].mime))
+            return mime2type[i].type;
+    }
+    return VD_AGENT_CLIPBOARD_NONE;
+}
+
 struct VDAgentWayland {
     UdscsConnection *vdagentd;
     int              debug;
@@ -89,6 +106,27 @@ struct VDAgentWayland {
      * advertised mime list is reachable via wl_proxy_get_user_data(offer).
      * Used to satisfy host VDAGENTD_CLIPBOARD_REQUEST messages. */
     struct ext_data_control_offer_v1 *current_offer;
+
+    /* Source we set on the device to expose host clipboard contents to the
+     * guest. NULL when the host doesn't own the clipboard. */
+    struct ext_data_control_source_v1 *current_source;
+
+    /* TRUE between set_selection(our_source) and source.cancelled / host
+     * RELEASE. Used to discard the `selection` event the compositor echoes
+     * back when we install our own source — otherwise we'd misread it as a
+     * guest-side copy and bounce a phantom GRAB to the daemon. */
+    gboolean we_own_clipboard;
+
+    /* In-flight paste request from a guest client: when the compositor fires
+     * `source.send`, we forward a VDAGENTD_CLIPBOARD_REQUEST to the daemon
+     * and stash the write-end fd here. The DATA reply, when it arrives via
+     * vdagent_wayland_clipboard_data, writes the bytes and closes the fd.
+     * `pending_send_fd == -1` means no request is in flight.  Concurrent
+     * paste requests are serialized: if a second `send` arrives while one
+     * is pending, the second fd is closed immediately (best-effort). */
+    int     pending_send_fd;
+    guint32 pending_send_sel;
+    guint32 pending_send_type;
 
     /* Output geometry. `width`/`height` are the values most recently sent
      * to the daemon; `pending_*` are staged from wl_output Mode events and
@@ -234,8 +272,6 @@ static void device_data_offer(void *data, struct ext_data_control_device_v1 *dev
  * type maps to any of the offered mimes. */
 static GArray *types_from_mimes(GPtrArray *mimes)
 {
-    /* Track which SPICE types we've already emitted so the same type isn't
-     * appended twice when multiple mime variants for it are offered. */
     gboolean seen[VD_AGENT_CLIPBOARD_IMAGE_JPG + 1] = { 0 };
     GArray *types = g_array_new(FALSE, FALSE, sizeof(guint32));
 
@@ -275,6 +311,17 @@ static void device_selection(void *data, struct ext_data_control_device_v1 *devi
         /* Clipboard cleared on the guest side. */
         return;
     }
+
+    /* While we own the clipboard, this `selection` event is the compositor
+     * echoing back the source we just installed — the offer it carries is a
+     * proxy for our own data, not a guest-side copy. Discard it: forwarding
+     * a GRAB to the daemon now would convince it the guest has new data and
+     * cause it to drop the host-side ownership we are trying to expose. */
+    if (w->we_own_clipboard) {
+        offer_destroy_with_mimes(id);
+        return;
+    }
+
     w->current_offer = id;
 
     mimes = offer_mimes(id);
@@ -326,6 +373,81 @@ static const struct ext_data_control_device_v1_listener device_listener = {
     .selection         = device_selection,
     .finished          = device_finished,
     .primary_selection = device_primary_selection,
+};
+
+/* ------------------------------------------------------------------ */
+/* ext_data_control_source_v1 — host-owned clipboard exposed to guest  */
+/* ------------------------------------------------------------------ */
+
+static void close_pending_send(VDAgentWayland *w)
+{
+    if (w->pending_send_fd >= 0) {
+        close(w->pending_send_fd);
+        w->pending_send_fd = -1;
+    }
+}
+
+/* Release whatever clipboard ownership state we hold: drop any in-flight
+ * paste, clear the we-own-clipboard flag, and destroy the source proxy. */
+static void release_source(VDAgentWayland *w)
+{
+    close_pending_send(w);
+    w->we_own_clipboard = FALSE;
+    g_clear_pointer(&w->current_source, ext_data_control_source_v1_destroy);
+}
+
+static void source_send(void *data, struct ext_data_control_source_v1 *source,
+                        const char *mime_type, int32_t fd)
+{
+    VDAgentWayland *w = data;
+    guint32 type = spice_type_for_mime(mime_type);
+
+    if (type == VD_AGENT_CLIPBOARD_NONE) {
+        if (w->debug)
+            syslog(LOG_DEBUG, "wayland: source.send for unknown mime %s",
+                   mime_type);
+        close(fd);
+        return;
+    }
+
+    if (w->pending_send_fd >= 0) {
+        /* Another paste is already in flight; the SPICE protocol only
+         * supports one in-flight REQUEST per selection, so drop this one. */
+        if (w->debug)
+            syslog(LOG_DEBUG,
+                   "wayland: source.send for %s while previous is pending, dropping",
+                   mime_type);
+        close(fd);
+        return;
+    }
+
+    w->pending_send_fd   = fd;
+    w->pending_send_sel  = VD_AGENT_CLIPBOARD_SELECTION_CLIPBOARD;
+    w->pending_send_type = type;
+
+    if (w->debug)
+        syslog(LOG_DEBUG, "wayland: source.send %s -> REQUEST type=%u",
+               mime_type, type);
+
+    udscs_write(w->vdagentd, VDAGENTD_CLIPBOARD_REQUEST,
+                VD_AGENT_CLIPBOARD_SELECTION_CLIPBOARD, type, NULL, 0);
+}
+
+static void source_cancelled(void *data, struct ext_data_control_source_v1 *source)
+{
+    VDAgentWayland *w = data;
+
+    if (w->debug)
+        syslog(LOG_DEBUG, "wayland: source cancelled");
+    if (w->current_source == source)
+        release_source(w);
+    else
+        close_pending_send(w);
+}
+
+static const struct ext_data_control_source_v1_listener source_listener = {
+    .send      = source_send,
+    .cancelled = source_cancelled,
 };
 
 /* ------------------------------------------------------------------ */
@@ -415,14 +537,16 @@ static void cleanup_resources(VDAgentWayland *w)
         g_source_remove(w->watch_id);
         w->watch_id = 0;
     }
-    g_clear_pointer(&w->channel,       g_io_channel_unref);
-    g_clear_pointer(&w->current_offer, offer_destroy_with_mimes);
-    g_clear_pointer(&w->device,        ext_data_control_device_v1_destroy);
-    g_clear_pointer(&w->data_control,  ext_data_control_manager_v1_destroy);
-    g_clear_pointer(&w->seat,          wl_seat_destroy);
-    g_clear_pointer(&w->output,        wl_output_destroy);
-    g_clear_pointer(&w->registry,      wl_registry_destroy);
-    g_clear_pointer(&w->display,       wl_display_disconnect);
+    close_pending_send(w);
+    g_clear_pointer(&w->channel,        g_io_channel_unref);
+    g_clear_pointer(&w->current_offer,  offer_destroy_with_mimes);
+    g_clear_pointer(&w->current_source, ext_data_control_source_v1_destroy);
+    g_clear_pointer(&w->device,         ext_data_control_device_v1_destroy);
+    g_clear_pointer(&w->data_control,   ext_data_control_manager_v1_destroy);
+    g_clear_pointer(&w->seat,           wl_seat_destroy);
+    g_clear_pointer(&w->output,         wl_output_destroy);
+    g_clear_pointer(&w->registry,       wl_registry_destroy);
+    g_clear_pointer(&w->display,        wl_display_disconnect);
 }
 
 gboolean vdagent_wayland_session_active(void)
@@ -438,6 +562,7 @@ VDAgentWayland *vdagent_wayland_create(UdscsConnection *vdagentd, int debug)
     w = g_new0(VDAgentWayland, 1);
     w->vdagentd = vdagentd;
     w->debug = debug;
+    w->pending_send_fd = -1;
 
     w->display = wl_display_connect(NULL);
     if (w->display == NULL) {
@@ -464,8 +589,6 @@ VDAgentWayland *vdagent_wayland_create(UdscsConnection *vdagentd, int debug)
         syslog(LOG_ERR, "wayland: compositor advertised no wl_seat");
         goto err;
     }
-    /* Get a data-control device for the seat and start listening for
-     * incoming clipboard offers. */
     w->device = ext_data_control_manager_v1_get_data_device(w->data_control,
                                                             w->seat);
     if (w->device == NULL) {
@@ -519,7 +642,108 @@ void vdagent_wayland_destroy(VDAgentWayland *w)
 void vdagent_wayland_clipboard_grab(VDAgentWayland *w, guint sel_id,
                                     guint32 *types, guint n_types)
 {
-    /* TODO: implemented in Feature 4 */
+    guint advertised = 0;
+
+    if (sel_id != VD_AGENT_CLIPBOARD_SELECTION_CLIPBOARD)
+        return;
+    if (w->data_control == NULL || w->device == NULL)
+        return;
+    if (n_types > MAX_CLIPBOARD_TYPES) {
+        syslog(LOG_WARNING, "wayland: host GRAB with %u types, capping at %u",
+               n_types, MAX_CLIPBOARD_TYPES);
+        n_types = MAX_CLIPBOARD_TYPES;
+    }
+
+    /* Drop any previous source — the compositor may have cancelled it
+     * already, but it's harmless to destroy twice. */
+    release_source(w);
+
+    w->current_source =
+        ext_data_control_manager_v1_create_data_source(w->data_control);
+    if (w->current_source == NULL) {
+        syslog(LOG_ERR, "wayland: create_data_source failed");
+        return;
+    }
+    ext_data_control_source_v1_add_listener(w->current_source,
+                                            &source_listener, w);
+
+    /* Advertise every mime variant for every type the host announced. */
+    for (guint i = 0; i < n_types; i++) {
+        for (gsize j = 0; j < G_N_ELEMENTS(mime2type); j++) {
+            if (mime2type[j].type == types[i]) {
+                ext_data_control_source_v1_offer(w->current_source,
+                                                 mime2type[j].mime);
+                advertised++;
+            }
+        }
+    }
+    if (advertised == 0) {
+        if (w->debug)
+            syslog(LOG_DEBUG,
+                   "wayland: host GRAB with no supported types, dropping");
+        g_clear_pointer(&w->current_source, ext_data_control_source_v1_destroy);
+        return;
+    }
+
+    w->we_own_clipboard = TRUE;
+    ext_data_control_device_v1_set_selection(w->device, w->current_source);
+    wl_display_flush(w->display);
+
+    syslog(LOG_INFO, "wayland: host GRAB, offering %u mime(s) for %u type(s)",
+           advertised, n_types);
+}
+
+void vdagent_wayland_clipboard_data(VDAgentWayland *w, guint sel_id, guint type,
+                                    guchar *data, guint size)
+{
+    ssize_t written = 0;
+
+    if (w->pending_send_fd < 0)
+        return; /* stray reply */
+    if (sel_id != w->pending_send_sel || type != w->pending_send_type) {
+        if (w->debug)
+            syslog(LOG_DEBUG,
+                   "wayland: DATA sel=%u type=%u doesn't match pending sel=%u type=%u",
+                   sel_id, type, w->pending_send_sel, w->pending_send_type);
+        close_pending_send(w);
+        return;
+    }
+    if (size > MAX_CLIPBOARD_BYTES) {
+        syslog(LOG_WARNING, "wayland: DATA payload %u exceeds %u byte cap, dropping",
+               size, MAX_CLIPBOARD_BYTES);
+        close_pending_send(w);
+        return;
+    }
+
+    if (type != VD_AGENT_CLIPBOARD_NONE && size > 0) {
+        while (written < (ssize_t)size) {
+            ssize_t n = write(w->pending_send_fd, data + written, size - written);
+            if (n < 0) {
+                if (errno == EINTR)
+                    continue;
+                syslog(LOG_ERR, "wayland: write to send fd: %s", strerror(errno));
+                break;
+            }
+            written += n;
+        }
+        if (w->debug)
+            syslog(LOG_DEBUG, "wayland: served %zd/%u bytes for type=%u",
+                   written, size, type);
+    }
+    close_pending_send(w);
+}
+
+void vdagent_wayland_clipboard_release(VDAgentWayland *w, guint sel_id)
+{
+    if (sel_id != VD_AGENT_CLIPBOARD_SELECTION_CLIPBOARD || w->current_source == NULL)
+        return;
+    /* Clear our entry from the device's selection — the compositor will
+     * fall back to whatever the guest had previously, or empty. */
+    if (w->device)
+        ext_data_control_device_v1_set_selection(w->device, NULL);
+    release_source(w);
+    if (w->display)
+        wl_display_flush(w->display);
 }
 
 /* Drain `w->current_offer` for `mime` via a fresh pipe. Returns a heap-owned
@@ -545,8 +769,15 @@ static GBytes *receive_offer(VDAgentWayland *w, const gchar *mime)
     close(fds[1]);
 
     buf = g_byte_array_new();
-    while ((n = read(fds[0], chunk, sizeof(chunk))) > 0)
+    while ((n = read(fds[0], chunk, sizeof(chunk))) > 0) {
+        if (buf->len + (gsize)n > MAX_CLIPBOARD_BYTES) {
+            syslog(LOG_WARNING,
+                   "wayland: offer for %s exceeds %u byte cap, truncating",
+                   mime, MAX_CLIPBOARD_BYTES);
+            break;
+        }
         g_byte_array_append(buf, chunk, n);
+    }
     close(fds[0]);
 
     if (n < 0) {
@@ -603,17 +834,6 @@ void vdagent_wayland_clipboard_request(VDAgentWayland *w, guint sel_id, guint ty
     udscs_write(w->vdagentd, VDAGENTD_CLIPBOARD_DATA, sel_id, type,
                 data, (uint32_t)len);
     g_bytes_unref(bytes);
-}
-
-void vdagent_wayland_clipboard_data(VDAgentWayland *w, guint sel_id, guint type,
-                                    guchar *data, guint size)
-{
-    /* TODO: implemented in Feature 4 */
-}
-
-void vdagent_wayland_clipboard_release(VDAgentWayland *w, guint sel_id)
-{
-    /* TODO: implemented in Feature 4 */
 }
 
 void vdagent_wayland_set_monitor_config(VDAgentWayland *w,

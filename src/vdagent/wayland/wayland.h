@@ -19,8 +19,6 @@
 #ifndef __VDAGENT_WAYLAND_H
 #define __VDAGENT_WAYLAND_H
 
-#ifdef WITH_WAYLAND
-
 #include <glib.h>
 #include <spice/vd_agent.h>
 
@@ -29,7 +27,7 @@
 typedef struct VDAgentWayland VDAgentWayland;
 
 /* Returns TRUE if a Wayland session is reachable (WAYLAND_DISPLAY set and a
- * compositor is listening). Doesn't allocate. */
+ * compositor is listening). Always FALSE when built --with-wayland=no. */
 gboolean vdagent_wayland_session_active(void);
 
 VDAgentWayland *vdagent_wayland_create(UdscsConnection *vdagentd, int debug);
@@ -43,7 +41,5 @@ void vdagent_wayland_clipboard_data(VDAgentWayland *w, guint sel_id, guint type,
 void vdagent_wayland_clipboard_release(VDAgentWayland *w, guint sel_id);
 void vdagent_wayland_set_monitor_config(VDAgentWayland *w,
                                         VDAgentMonitorsConfig *mon_config);
-
-#endif /* WITH_WAYLAND */
 
 #endif /* __VDAGENT_WAYLAND_H */

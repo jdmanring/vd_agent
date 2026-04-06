@@ -59,6 +59,11 @@ src_spice_vdagent_SOURCES =			\
 	src/vdagent/x11.c			\
 	src/vdagent/x11.h			\
 	src/vdagent/vdagent.c			\
+	src/vdagent/wayland/wayland.c		\
+	src/vdagent/wayland/wayland.h		\
+	src/vdagent/wayland/internal.h		\
+	src/vdagent/wayland/display.c		\
+	src/vdagent/wayland/clipboard.c		\
 	$(NULL)
 
 if WITH_WAYLAND
@@ -78,8 +83,6 @@ src/vdagent/wayland/ext-data-control-v1-protocol.c: $(EXT_DATA_CONTROL_XML)
 	$(AM_V_GEN)$(MKDIR_P) $(@D) && $(WAYLAND_SCANNER) private-code $< $@
 
 src_spice_vdagent_SOURCES +=				\
-	src/vdagent/wayland/wayland.c			\
-	src/vdagent/wayland/wayland.h			\
 	src/vdagent/wayland/ext-data-control-v1-protocol.c	\
 	src/vdagent/wayland/ext-data-control-v1-protocol.h	\
 	$(NULL)

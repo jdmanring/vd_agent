@@ -23,6 +23,7 @@
 #include <string.h>
 #include <syslog.h>
 
+#include <glib.h>
 #include <wayland-client.h>
 
 #include "ext-data-control-v1-protocol.h"
@@ -32,9 +33,94 @@
 struct VDAgentWayland {
     UdscsConnection *vdagentd;
     int              debug;
-    /* TODO: wl_display, wl_seat, wl_output, ext_data_control_manager_v1,
-     * resolution tracking, in-flight clipboard source/offer state. */
+
+    struct wl_display    *display;
+    struct wl_registry   *registry;
+    struct wl_seat       *seat;
+    struct wl_output     *output;
+    struct ext_data_control_manager_v1 *data_control;
+
+    GIOChannel *channel;
+    guint       watch_id;
 };
+
+/* ------------------------------------------------------------------ */
+/* Registry binding                                                    */
+/* ------------------------------------------------------------------ */
+
+static void registry_global(void *data, struct wl_registry *registry,
+                            uint32_t name, const char *interface, uint32_t version)
+{
+    VDAgentWayland *w = data;
+
+    if (strcmp(interface, wl_seat_interface.name) == 0 && w->seat == NULL) {
+        w->seat = wl_registry_bind(registry, name, &wl_seat_interface,
+                                   MIN(version, 1));
+        if (w->debug)
+            syslog(LOG_DEBUG, "wayland: bound %s v%u", interface, version);
+    } else if (strcmp(interface, wl_output_interface.name) == 0 && w->output == NULL) {
+        w->output = wl_registry_bind(registry, name, &wl_output_interface,
+                                     MIN(version, 2));
+        if (w->debug)
+            syslog(LOG_DEBUG, "wayland: bound %s v%u", interface, version);
+    } else if (strcmp(interface, ext_data_control_manager_v1_interface.name) == 0
+               && w->data_control == NULL) {
+        w->data_control = wl_registry_bind(registry, name,
+                                           &ext_data_control_manager_v1_interface,
+                                           MIN(version, 1));
+        syslog(LOG_INFO, "wayland: bound %s v%u", interface, version);
+    }
+}
+
+static void registry_global_remove(void *data, struct wl_registry *registry,
+                                   uint32_t name)
+{
+    (void)data;
+    (void)registry;
+    (void)name;
+}
+
+static const struct wl_registry_listener registry_listener = {
+    .global        = registry_global,
+    .global_remove = registry_global_remove,
+};
+
+/* ------------------------------------------------------------------ */
+/* GMainLoop integration                                               */
+/* ------------------------------------------------------------------ */
+
+static gboolean wayland_io_cb(GIOChannel *source, GIOCondition cond, gpointer data)
+{
+    VDAgentWayland *w = data;
+
+    (void)source;
+
+    if (cond & (G_IO_ERR | G_IO_HUP)) {
+        syslog(LOG_ERR, "wayland: display fd error/hup, terminating");
+        return G_SOURCE_REMOVE;
+    }
+
+    while (wl_display_prepare_read(w->display) != 0) {
+        if (wl_display_dispatch_pending(w->display) < 0) {
+            syslog(LOG_ERR, "wayland: dispatch_pending failed");
+            return G_SOURCE_REMOVE;
+        }
+    }
+    if (wl_display_read_events(w->display) < 0) {
+        syslog(LOG_ERR, "wayland: read_events failed");
+        return G_SOURCE_REMOVE;
+    }
+    if (wl_display_dispatch_pending(w->display) < 0) {
+        syslog(LOG_ERR, "wayland: dispatch_pending failed");
+        return G_SOURCE_REMOVE;
+    }
+    wl_display_flush(w->display);
+    return G_SOURCE_CONTINUE;
+}
+
+/* ------------------------------------------------------------------ */
+/* Public API                                                          */
+/* ------------------------------------------------------------------ */
 
 gboolean vdagent_wayland_session_active(void)
 {
@@ -50,14 +136,87 @@ VDAgentWayland *vdagent_wayland_create(UdscsConnection *vdagentd, int debug)
     w->vdagentd = vdagentd;
     w->debug = debug;
 
-    syslog(LOG_INFO, "wayland: backend stub created (no behaviour wired yet)");
+    w->display = wl_display_connect(NULL);
+    if (w->display == NULL) {
+        syslog(LOG_ERR, "wayland: failed to connect to display");
+        g_free(w);
+        return NULL;
+    }
+
+    w->registry = wl_display_get_registry(w->display);
+    wl_registry_add_listener(w->registry, &registry_listener, w);
+
+    /* First roundtrip: registry advertisements arrive. */
+    if (wl_display_roundtrip(w->display) < 0) {
+        syslog(LOG_ERR, "wayland: initial roundtrip failed");
+        goto err;
+    }
+
+    if (w->data_control == NULL) {
+        syslog(LOG_ERR,
+               "wayland: compositor does not advertise ext_data_control_manager_v1");
+        goto err;
+    }
+    if (w->seat == NULL) {
+        syslog(LOG_ERR, "wayland: compositor advertised no wl_seat");
+        goto err;
+    }
+    if (w->output == NULL) {
+        syslog(LOG_WARNING, "wayland: compositor advertised no wl_output");
+    }
+
+    /* Hand the display fd to the GMainLoop so events drain in the same
+     * iteration as the udscs socket. */
+    w->channel = g_io_channel_unix_new(wl_display_get_fd(w->display));
+    if (w->channel == NULL) {
+        syslog(LOG_ERR, "wayland: failed to create GIOChannel");
+        goto err;
+    }
+    g_io_channel_set_encoding(w->channel, NULL, NULL);
+    w->watch_id = g_io_add_watch(w->channel,
+                                 G_IO_IN | G_IO_ERR | G_IO_HUP,
+                                 wayland_io_cb, w);
+    wl_display_flush(w->display);
+
+    syslog(LOG_INFO, "wayland: backend ready");
     return w;
+
+err:
+    if (w->data_control)
+        ext_data_control_manager_v1_destroy(w->data_control);
+    if (w->seat)
+        wl_seat_destroy(w->seat);
+    if (w->output)
+        wl_output_destroy(w->output);
+    if (w->registry)
+        wl_registry_destroy(w->registry);
+    if (w->display)
+        wl_display_disconnect(w->display);
+    g_free(w);
+    return NULL;
 }
 
 void vdagent_wayland_destroy(VDAgentWayland *w)
 {
     if (w == NULL)
         return;
+
+    if (w->watch_id)
+        g_source_remove(w->watch_id);
+    if (w->channel)
+        g_io_channel_unref(w->channel);
+
+    if (w->data_control)
+        ext_data_control_manager_v1_destroy(w->data_control);
+    if (w->seat)
+        wl_seat_destroy(w->seat);
+    if (w->output)
+        wl_output_destroy(w->output);
+    if (w->registry)
+        wl_registry_destroy(w->registry);
+    if (w->display)
+        wl_display_disconnect(w->display);
+
     g_free(w);
 }
 

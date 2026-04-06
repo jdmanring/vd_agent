@@ -41,6 +41,9 @@
 #include "file-xfers.h"
 #include "clipboard.h"
 #include "display.h"
+#ifdef WITH_WAYLAND
+# include "wayland/wayland.h"
+#endif
 
 #define MAX_RETRY_CONNECT_SYSTEM_AGENT 60
 
@@ -50,6 +53,9 @@ typedef struct VDAgent {
     struct vdagent_file_xfers *xfers;
     UdscsConnection *conn;
     gint udscs_num_retry;
+#ifdef WITH_WAYLAND
+    VDAgentWayland *wayland;
+#endif
 
     GMainLoop *loop;
 } VDAgent;
@@ -99,6 +105,18 @@ static GOptionEntry entries[] = {
     { NULL }
 };
 
+/* On Wayland we don't query _NET_WM_NAME — desktop-icon detection on Wayland
+ * is desktop-environment-specific (KDE Plasma's Folder View, GNOME's
+ * deja-dup/extensions, etc.) and there is no portable equivalent. The
+ * downstream effect of returning FALSE here is that file transfers default
+ * to ~/Downloads, which is the safer fallback. */
+static gboolean agent_has_icons_on_desktop(VDAgent *agent)
+{
+    if (agent->display == NULL)
+        return FALSE;
+    return vdagent_display_has_icons_on_desktop(agent->display);
+}
+
 /**
  * xfer_get_download_directory
  *
@@ -116,7 +134,7 @@ static const gchar *xfer_get_download_directory(VDAgent *agent)
         return fx_dir;
     }
 
-    return g_get_user_special_dir(vdagent_display_has_icons_on_desktop(agent->display) ?
+    return g_get_user_special_dir(agent_has_icons_on_desktop(agent) ?
                                   G_USER_DIRECTORY_DESKTOP :
                                   G_USER_DIRECTORY_DOWNLOAD);
 }
@@ -146,7 +164,7 @@ static gboolean vdagent_init_file_xfer(VDAgent *agent)
     }
 
     open_dir = fx_open_dir == -1 ?
-               !vdagent_display_has_icons_on_desktop(agent->display) :
+               !agent_has_icons_on_desktop(agent) :
                fx_open_dir;
 
     agent->xfers = vdagent_file_xfers_create(agent->conn, xfer_dir,
@@ -181,20 +199,55 @@ static void daemon_read_complete(UdscsConnection *conn,
 
     switch (header->type) {
     case VDAGENTD_MONITORS_CONFIG:
+#ifdef WITH_WAYLAND
+        if (agent->wayland) {
+            vdagent_wayland_set_monitor_config(agent->wayland,
+                                               (VDAgentMonitorsConfig *)data);
+            break;
+        }
+#endif
         vdagent_display_set_monitor_config(agent->display, (VDAgentMonitorsConfig *)data, 0);
         break;
     case VDAGENTD_CLIPBOARD_REQUEST:
+#ifdef WITH_WAYLAND
+        if (agent->wayland) {
+            vdagent_wayland_clipboard_request(agent->wayland,
+                                              header->arg1, header->arg2);
+            break;
+        }
+#endif
         vdagent_clipboard_request(agent->clipboards, header->arg1, header->arg2);
         break;
     case VDAGENTD_CLIPBOARD_GRAB:
+#ifdef WITH_WAYLAND
+        if (agent->wayland) {
+            vdagent_wayland_clipboard_grab(agent->wayland, header->arg1,
+                                           (guint32 *)data,
+                                           header->size / sizeof(guint32));
+            break;
+        }
+#endif
         vdagent_clipboard_grab(agent->clipboards, header->arg1,
                                (guint32 *)data, header->size / sizeof(guint32));
         break;
     case VDAGENTD_CLIPBOARD_DATA:
+#ifdef WITH_WAYLAND
+        if (agent->wayland) {
+            vdagent_wayland_clipboard_data(agent->wayland, header->arg1,
+                                           header->arg2, data, header->size);
+            break;
+        }
+#endif
         vdagent_clipboard_data(agent->clipboards, header->arg1, header->arg2,
                                data, header->size);
         break;
     case VDAGENTD_CLIPBOARD_RELEASE:
+#ifdef WITH_WAYLAND
+        if (agent->wayland) {
+            vdagent_wayland_clipboard_release(agent->wayland, header->arg1);
+            break;
+        }
+#endif
         vdagent_clipboard_release(agent->clipboards, header->arg1);
         break;
     case VDAGENTD_VERSION:
@@ -251,10 +304,19 @@ static void daemon_read_complete(UdscsConnection *conn,
         }
         break;
     case VDAGENTD_GRAPHICS_DEVICE_INFO:
+#ifdef WITH_WAYLAND
+        if (agent->wayland) {
+            /* No equivalent device-info path on Wayland; ignore. */
+            break;
+        }
+#endif
         vdagent_display_handle_graphics_device_info(agent->display, data, header->size);
         break;
     case VDAGENTD_CLIENT_DISCONNECTED:
-        vdagent_clipboards_release_all(agent->clipboards);
+#ifdef WITH_WAYLAND
+        if (!agent->wayland)
+#endif
+            vdagent_clipboards_release_all(agent->clipboards);
         if (vdagent_finalize_file_xfer(agent)) {
             vdagent_init_file_xfer(agent);
         }
@@ -363,6 +425,9 @@ static VDAgent *vdagent_new(void)
 static void vdagent_destroy(VDAgent *agent)
 {
     vdagent_finalize_file_xfer(agent);
+#ifdef WITH_WAYLAND
+    g_clear_pointer(&agent->wayland, vdagent_wayland_destroy);
+#endif
     vdagent_display_destroy(agent->display, agent->conn == NULL);
     g_clear_pointer(&agent->conn, vdagent_connection_destroy);
 
@@ -410,16 +475,27 @@ static gboolean vdagent_init_async_cb(gpointer user_data)
     agent->udscs_num_retry = 0;
     g_object_set_data(G_OBJECT(agent->conn), "agent", agent);
 
-    agent->display = vdagent_display_create(agent->conn, debug, x11_sync);
-    if (agent->display == NULL)
-        goto err_init;
-
+#ifdef WITH_WAYLAND
+    if (vdagent_wayland_session_active()) {
+        agent->wayland = vdagent_wayland_create(agent->conn, debug);
+        if (agent->wayland == NULL) {
+            syslog(LOG_WARNING,
+                   "wayland: backend init failed, falling back to X11");
+        }
+    }
+    if (agent->wayland == NULL) {
+#endif
+        agent->display = vdagent_display_create(agent->conn, debug, x11_sync);
+        if (agent->display == NULL)
+            goto err_init;
+        agent->clipboards = vdagent_clipboards_new(vdagent_display_get_x11(agent->display));
+        vdagent_clipboards_set_conn(agent->clipboards, agent->conn);
+#ifdef WITH_WAYLAND
+    }
+#endif
 
     if (!vdagent_init_file_xfer(agent))
         syslog(LOG_WARNING, "File transfer is disabled");
-
-    agent->clipboards = vdagent_clipboards_new(vdagent_display_get_x11(agent->display));
-    vdagent_clipboards_set_conn(agent->clipboards, agent->conn);
 
     if (parent_socket != -1) {
         if (write(parent_socket, "OK", 2) != 2)

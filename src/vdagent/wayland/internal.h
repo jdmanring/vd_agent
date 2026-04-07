@@ -40,23 +40,26 @@ struct VDAgentWayland {
     struct ext_data_control_manager_v1 *data_control;
     struct ext_data_control_device_v1  *device;
 
-    /* Most recently committed guest-side clipboard offer; mime list lives in
-     * its wl_proxy user_data. NULL when the guest clipboard is empty. */
-    struct ext_data_control_offer_v1 *current_offer;
+    /* Per-selection state, indexed by VD_AGENT_CLIPBOARD_SELECTION_*.
+     * [0] = CLIPBOARD, [1] = PRIMARY. SECONDARY has no wayland counterpart. */
+#define VDAGENT_WAYLAND_N_SELECTIONS 2
 
-    /* Source we install on the device to expose host-owned clipboard data
-     * to guest applications. NULL when we don't own the clipboard. */
-    struct ext_data_control_source_v1 *current_source;
+    /* Most recently committed guest-side offer; mime list lives in its
+     * wl_proxy user_data. NULL when that selection is empty. */
+    struct ext_data_control_offer_v1  *current_offer[VDAGENT_WAYLAND_N_SELECTIONS];
 
-    /* TRUE while our source is the active selection. Discards the `selection`
+    /* Source we install on the device to expose host-owned data to guest
+     * applications. NULL when we don't own that selection. */
+    struct ext_data_control_source_v1 *current_source[VDAGENT_WAYLAND_N_SELECTIONS];
+
+    /* TRUE while our source is the active selection. Discards the selection
      * event the compositor echoes back when we install our own source. */
-    gboolean we_own_clipboard;
+    gboolean we_own[VDAGENT_WAYLAND_N_SELECTIONS];
 
     /* In-flight paste: source.send stashes the write-end fd here; the DATA
      * reply later writes the bytes and closes it. -1 = idle. */
-    int     pending_send_fd;
-    guint32 pending_send_sel;
-    guint32 pending_send_type;
+    int     pending_send_fd[VDAGENT_WAYLAND_N_SELECTIONS];
+    guint32 pending_send_type[VDAGENT_WAYLAND_N_SELECTIONS];
 
     /* Tracked output mode. `width`/`height` are what we last reported;
      * `pending_*` are staged from wl_output Mode events and committed on Done. */

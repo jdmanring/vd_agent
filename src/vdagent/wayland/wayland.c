@@ -107,7 +107,8 @@ VDAgentWayland *vdagent_wayland_create(UdscsConnection *vdagentd, int debug)
     VDAgentWayland *w = g_new0(VDAgentWayland, 1);
     w->vdagentd = vdagentd;
     w->debug = debug;
-    w->pending_send_fd = -1;
+    for (guint s = 0; s < VDAGENT_WAYLAND_N_SELECTIONS; s++)
+        w->pending_send_fd[s] = -1;
 
     w->display = wl_display_connect(NULL);
     if (w->display == NULL) {

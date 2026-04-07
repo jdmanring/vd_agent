@@ -38,6 +38,16 @@
 #define MAX_CLIPBOARD_TYPES  32
 #define MAX_CLIPBOARD_BYTES  (64 * 1024 * 1024)
 
+G_STATIC_ASSERT(VD_AGENT_CLIPBOARD_SELECTION_CLIPBOARD == 0);
+G_STATIC_ASSERT(VD_AGENT_CLIPBOARD_SELECTION_PRIMARY == 1);
+G_STATIC_ASSERT(VDAGENT_WAYLAND_N_SELECTIONS ==
+                VD_AGENT_CLIPBOARD_SELECTION_PRIMARY + 1);
+
+static const char *sel_name(guint sel_id)
+{
+    return sel_id == VD_AGENT_CLIPBOARD_SELECTION_PRIMARY ? "primary" : "clipboard";
+}
+
 /* mime ↔ SPICE clipboard type mapping. Same set as clipboard.c's atom2agent.
  * The first entry for any type is the canonical mime we use when we need to
  * pick one. */
@@ -119,6 +129,8 @@ static const struct ext_data_control_offer_v1_listener offer_listener = {
 
 /* data-control device ------------------------------------------------- */
 
+static void close_pending_send(VDAgentWayland *w, guint sel_id);
+
 static void device_data_offer(void *data, struct ext_data_control_device_v1 *device,
                               struct ext_data_control_offer_v1 *id)
 {
@@ -152,37 +164,53 @@ static GArray *types_from_mimes(GPtrArray *mimes)
     return types;
 }
 
-static void device_selection(void *data, struct ext_data_control_device_v1 *device,
-                             struct ext_data_control_offer_v1 *id)
+/* Body shared between device_selection and device_primary_selection. */
+static void handle_offer(VDAgentWayland *w, guint sel_id,
+                         struct ext_data_control_offer_v1 *id)
 {
-    VDAgentWayland *w = data;
+    GPtrArray *mimes;
+    GArray *types;
 
-    if (w->current_offer != NULL && w->current_offer != id) {
-        offer_destroy_with_mimes(w->current_offer);
-        w->current_offer = NULL;
+    if (w->current_offer[sel_id] != NULL && w->current_offer[sel_id] != id) {
+        offer_destroy_with_mimes(w->current_offer[sel_id]);
+        w->current_offer[sel_id] = NULL;
     }
     if (id == NULL)
         return;
 
-    if (w->we_own_clipboard) {
+    if (w->we_own[sel_id]) {
         /* Echo of our own set_selection — discard, don't bounce a GRAB. */
         offer_destroy_with_mimes(id);
         return;
     }
 
-    w->current_offer = id;
-    GPtrArray *mimes = offer_mimes(id);
-    GArray *types = (mimes && mimes->len) ? types_from_mimes(mimes) : NULL;
+    w->current_offer[sel_id] = id;
+    mimes = offer_mimes(id);
+    types = (mimes && mimes->len) ? types_from_mimes(mimes) : NULL;
     if (types == NULL) {
         if (w->debug)
-            syslog(LOG_DEBUG, "wayland: guest selection has no supported mime");
+            syslog(LOG_DEBUG, "wayland: guest %s has no supported mime",
+                   sel_name(sel_id));
         return;
     }
-    syslog(LOG_INFO, "wayland: guest selection changed, GRAB %u type(s)", types->len);
-    udscs_write(w->vdagentd, VDAGENTD_CLIPBOARD_GRAB,
-                VD_AGENT_CLIPBOARD_SELECTION_CLIPBOARD, 0,
+    syslog(LOG_INFO, "wayland: guest %s changed, GRAB %u type(s)",
+           sel_name(sel_id), types->len);
+    udscs_write(w->vdagentd, VDAGENTD_CLIPBOARD_GRAB, sel_id, 0,
                 (uint8_t *)types->data, types->len * sizeof(guint32));
     g_array_free(types, TRUE);
+}
+
+static void device_selection(void *data, struct ext_data_control_device_v1 *device,
+                             struct ext_data_control_offer_v1 *id)
+{
+    handle_offer(data, VD_AGENT_CLIPBOARD_SELECTION_CLIPBOARD, id);
+}
+
+static void device_primary_selection(void *data,
+                                     struct ext_data_control_device_v1 *device,
+                                     struct ext_data_control_offer_v1 *id)
+{
+    handle_offer(data, VD_AGENT_CLIPBOARD_SELECTION_PRIMARY, id);
 }
 
 static void device_finished(void *data, struct ext_data_control_device_v1 *device)
@@ -190,23 +218,16 @@ static void device_finished(void *data, struct ext_data_control_device_v1 *devic
     VDAgentWayland *w = data;
 
     syslog(LOG_WARNING, "wayland: data control device finished");
-    if (w->current_offer) {
-        offer_destroy_with_mimes(w->current_offer);
-        w->current_offer = NULL;
+    for (guint s = 0; s < VDAGENT_WAYLAND_N_SELECTIONS; s++) {
+        close_pending_send(w, s);
+        g_clear_pointer(&w->current_offer[s],  offer_destroy_with_mimes);
+        g_clear_pointer(&w->current_source[s], ext_data_control_source_v1_destroy);
+        w->we_own[s] = FALSE;
     }
     if (w->device == device) {
         ext_data_control_device_v1_destroy(w->device);
         w->device = NULL;
     }
-}
-
-static void device_primary_selection(void *data,
-                                     struct ext_data_control_device_v1 *device,
-                                     struct ext_data_control_offer_v1 *id)
-{
-    /* Primary selection is intentionally not forwarded; just clean up. */
-    if (id != NULL)
-        offer_destroy_with_mimes(id);
 }
 
 static const struct ext_data_control_device_v1_listener device_listener = {
@@ -218,61 +239,79 @@ static const struct ext_data_control_device_v1_listener device_listener = {
 
 /* data-control source ------------------------------------------------- */
 
-static void close_pending_send(VDAgentWayland *w)
+static void close_pending_send(VDAgentWayland *w, guint sel_id)
 {
-    if (w->pending_send_fd >= 0) {
-        close(w->pending_send_fd);
-        w->pending_send_fd = -1;
+    if (w->pending_send_fd[sel_id] >= 0) {
+        close(w->pending_send_fd[sel_id]);
+        w->pending_send_fd[sel_id] = -1;
     }
 }
 
-static void release_source(VDAgentWayland *w)
+static void release_source(VDAgentWayland *w, guint sel_id)
 {
-    close_pending_send(w);
-    w->we_own_clipboard = FALSE;
-    g_clear_pointer(&w->current_source, ext_data_control_source_v1_destroy);
+    close_pending_send(w, sel_id);
+    w->we_own[sel_id] = FALSE;
+    g_clear_pointer(&w->current_source[sel_id],
+                    ext_data_control_source_v1_destroy);
+}
+
+/* Locate which selection a source pointer belongs to, or
+ * VDAGENT_WAYLAND_N_SELECTIONS if none — happens when source.send arrives
+ * after we've already torn the source down. */
+static guint sel_for_source(VDAgentWayland *w,
+                            struct ext_data_control_source_v1 *source)
+{
+    for (guint s = 0; s < VDAGENT_WAYLAND_N_SELECTIONS; s++)
+        if (w->current_source[s] == source)
+            return s;
+    return VDAGENT_WAYLAND_N_SELECTIONS;
 }
 
 static void source_send(void *data, struct ext_data_control_source_v1 *source,
                         const char *mime_type, int32_t fd)
 {
     VDAgentWayland *w = data;
-    guint32 type = spice_type_for_mime(mime_type);
+    guint sel_id = sel_for_source(w, source);
+    guint32 type;
 
+    if (sel_id >= VDAGENT_WAYLAND_N_SELECTIONS) {
+        close(fd);
+        return;
+    }
+    type = spice_type_for_mime(mime_type);
     if (type == VD_AGENT_CLIPBOARD_NONE) {
         if (w->debug)
             syslog(LOG_DEBUG, "wayland: source.send for unknown mime %s", mime_type);
         close(fd);
         return;
     }
-    if (w->pending_send_fd >= 0) {
+    if (w->pending_send_fd[sel_id] >= 0) {
         if (w->debug)
-            syslog(LOG_DEBUG, "wayland: source.send for %s while previous is pending, dropping",
+            syslog(LOG_DEBUG,
+                   "wayland: source.send for %s while previous is pending, dropping",
                    mime_type);
         close(fd);
         return;
     }
 
-    w->pending_send_fd   = fd;
-    w->pending_send_sel  = VD_AGENT_CLIPBOARD_SELECTION_CLIPBOARD;
-    w->pending_send_type = type;
+    w->pending_send_fd[sel_id]   = fd;
+    w->pending_send_type[sel_id] = type;
     if (w->debug)
-        syslog(LOG_DEBUG, "wayland: source.send %s -> REQUEST type=%u",
-               mime_type, type);
-    udscs_write(w->vdagentd, VDAGENTD_CLIPBOARD_REQUEST,
-                VD_AGENT_CLIPBOARD_SELECTION_CLIPBOARD, type, NULL, 0);
+        syslog(LOG_DEBUG, "wayland: %s source.send %s -> REQUEST type=%u",
+               sel_name(sel_id), mime_type, type);
+    udscs_write(w->vdagentd, VDAGENTD_CLIPBOARD_REQUEST, sel_id, type, NULL, 0);
 }
 
 static void source_cancelled(void *data, struct ext_data_control_source_v1 *source)
 {
     VDAgentWayland *w = data;
+    guint sel_id = sel_for_source(w, source);
 
+    if (sel_id >= VDAGENT_WAYLAND_N_SELECTIONS)
+        return;
     if (w->debug)
-        syslog(LOG_DEBUG, "wayland: source cancelled");
-    if (w->current_source == source)
-        release_source(w);
-    else
-        close_pending_send(w);
+        syslog(LOG_DEBUG, "wayland: %s source cancelled", sel_name(sel_id));
+    release_source(w, sel_id);
 }
 
 static const struct ext_data_control_source_v1_listener source_listener = {
@@ -295,20 +334,31 @@ gboolean vdagent_wayland_clipboard_attach(VDAgentWayland *w)
 
 void vdagent_wayland_clipboard_release_state(VDAgentWayland *w)
 {
-    close_pending_send(w);
-    g_clear_pointer(&w->current_offer,  offer_destroy_with_mimes);
-    g_clear_pointer(&w->current_source, ext_data_control_source_v1_destroy);
-    g_clear_pointer(&w->device,         ext_data_control_device_v1_destroy);
+    for (guint s = 0; s < VDAGENT_WAYLAND_N_SELECTIONS; s++) {
+        close_pending_send(w, s);
+        g_clear_pointer(&w->current_offer[s],  offer_destroy_with_mimes);
+        g_clear_pointer(&w->current_source[s], ext_data_control_source_v1_destroy);
+    }
+    g_clear_pointer(&w->device, ext_data_control_device_v1_destroy);
 }
 
 /* Public API: clipboard ----------------------------------------------- */
+
+static void install_selection(VDAgentWayland *w, guint sel_id,
+                              struct ext_data_control_source_v1 *source)
+{
+    if (sel_id == VD_AGENT_CLIPBOARD_SELECTION_PRIMARY)
+        ext_data_control_device_v1_set_primary_selection(w->device, source);
+    else
+        ext_data_control_device_v1_set_selection(w->device, source);
+}
 
 void vdagent_wayland_clipboard_grab(VDAgentWayland *w, guint sel_id,
                                     guint32 *types, guint n_types)
 {
     guint advertised = 0;
 
-    if (sel_id != VD_AGENT_CLIPBOARD_SELECTION_CLIPBOARD)
+    if (sel_id >= VDAGENT_WAYLAND_N_SELECTIONS)
         return;
     if (w->data_control == NULL || w->device == NULL)
         return;
@@ -318,35 +368,41 @@ void vdagent_wayland_clipboard_grab(VDAgentWayland *w, guint sel_id,
         n_types = MAX_CLIPBOARD_TYPES;
     }
 
-    release_source(w);
+    release_source(w, sel_id);
 
-    w->current_source = ext_data_control_manager_v1_create_data_source(w->data_control);
-    if (w->current_source == NULL) {
+    w->current_source[sel_id] =
+        ext_data_control_manager_v1_create_data_source(w->data_control);
+    if (w->current_source[sel_id] == NULL) {
         syslog(LOG_ERR, "wayland: create_data_source failed");
         return;
     }
-    ext_data_control_source_v1_add_listener(w->current_source, &source_listener, w);
+    ext_data_control_source_v1_add_listener(w->current_source[sel_id],
+                                            &source_listener, w);
 
     for (guint i = 0; i < n_types; i++) {
         for (gsize j = 0; j < G_N_ELEMENTS(mime2type); j++) {
             if (mime2type[j].type == types[i]) {
-                ext_data_control_source_v1_offer(w->current_source, mime2type[j].mime);
+                ext_data_control_source_v1_offer(w->current_source[sel_id],
+                                                 mime2type[j].mime);
                 advertised++;
             }
         }
     }
     if (advertised == 0) {
         if (w->debug)
-            syslog(LOG_DEBUG, "wayland: host GRAB with no supported types, dropping");
-        g_clear_pointer(&w->current_source, ext_data_control_source_v1_destroy);
+            syslog(LOG_DEBUG,
+                   "wayland: host %s GRAB with no supported types, dropping",
+                   sel_name(sel_id));
+        g_clear_pointer(&w->current_source[sel_id],
+                        ext_data_control_source_v1_destroy);
         return;
     }
 
-    w->we_own_clipboard = TRUE;
-    ext_data_control_device_v1_set_selection(w->device, w->current_source);
+    w->we_own[sel_id] = TRUE;
+    install_selection(w, sel_id, w->current_source[sel_id]);
     wl_display_flush(w->display);
-    syslog(LOG_INFO, "wayland: host GRAB, offering %u mime(s) for %u type(s)",
-           advertised, n_types);
+    syslog(LOG_INFO, "wayland: host %s GRAB, offering %u mime(s) for %u type(s)",
+           sel_name(sel_id), advertised, n_types);
 }
 
 void vdagent_wayland_clipboard_data(VDAgentWayland *w, guint sel_id, guint type,
@@ -354,25 +410,27 @@ void vdagent_wayland_clipboard_data(VDAgentWayland *w, guint sel_id, guint type,
 {
     ssize_t written = 0;
 
-    if (w->pending_send_fd < 0)
+    if (sel_id >= VDAGENT_WAYLAND_N_SELECTIONS || w->pending_send_fd[sel_id] < 0)
         return; /* stray reply */
-    if (sel_id != w->pending_send_sel || type != w->pending_send_type) {
+    if (type != w->pending_send_type[sel_id]) {
         if (w->debug)
-            syslog(LOG_DEBUG, "wayland: DATA sel=%u type=%u doesn't match pending sel=%u type=%u",
-                   sel_id, type, w->pending_send_sel, w->pending_send_type);
-        close_pending_send(w);
+            syslog(LOG_DEBUG,
+                   "wayland: %s DATA type=%u doesn't match pending type=%u",
+                   sel_name(sel_id), type, w->pending_send_type[sel_id]);
+        close_pending_send(w, sel_id);
         return;
     }
     if (size > MAX_CLIPBOARD_BYTES) {
         syslog(LOG_WARNING, "wayland: DATA payload %u exceeds %u byte cap, dropping",
                size, MAX_CLIPBOARD_BYTES);
-        close_pending_send(w);
+        close_pending_send(w, sel_id);
         return;
     }
 
     if (type != VD_AGENT_CLIPBOARD_NONE && size > 0) {
         while (written < (ssize_t)size) {
-            ssize_t n = write(w->pending_send_fd, data + written, size - written);
+            ssize_t n = write(w->pending_send_fd[sel_id],
+                              data + written, size - written);
             if (n < 0) {
                 if (errno == EINTR)
                     continue;
@@ -382,25 +440,27 @@ void vdagent_wayland_clipboard_data(VDAgentWayland *w, guint sel_id, guint type,
             written += n;
         }
         if (w->debug)
-            syslog(LOG_DEBUG, "wayland: served %zd/%u bytes for type=%u",
-                   written, size, type);
+            syslog(LOG_DEBUG, "wayland: served %zd/%u bytes for %s type=%u",
+                   written, size, sel_name(sel_id), type);
     }
-    close_pending_send(w);
+    close_pending_send(w, sel_id);
 }
 
 void vdagent_wayland_clipboard_release(VDAgentWayland *w, guint sel_id)
 {
-    if (sel_id != VD_AGENT_CLIPBOARD_SELECTION_CLIPBOARD || w->current_source == NULL)
+    if (sel_id >= VDAGENT_WAYLAND_N_SELECTIONS || w->current_source[sel_id] == NULL)
         return;
     if (w->device)
-        ext_data_control_device_v1_set_selection(w->device, NULL);
-    release_source(w);
+        install_selection(w, sel_id, NULL);
+    release_source(w, sel_id);
     if (w->display)
         wl_display_flush(w->display);
 }
 
-/* Drain `w->current_offer` for `mime` via a fresh pipe. */
-static GBytes *receive_offer(VDAgentWayland *w, const gchar *mime)
+/* Drain `offer` for `mime` via a fresh pipe. */
+static GBytes *receive_offer(VDAgentWayland *w,
+                             struct ext_data_control_offer_v1 *offer,
+                             const gchar *mime)
 {
     int fds[2];
     GByteArray *buf;
@@ -414,7 +474,7 @@ static GBytes *receive_offer(VDAgentWayland *w, const gchar *mime)
         return NULL;
     }
 
-    ext_data_control_offer_v1_receive(w->current_offer, mime, fds[1]);
+    ext_data_control_offer_v1_receive(offer, mime, fds[1]);
     /* Push the request out and drop our write end so read() sees EOF. */
     wl_display_flush(w->display);
     close(fds[1]);
@@ -444,32 +504,36 @@ static GBytes *receive_offer(VDAgentWayland *w, const gchar *mime)
 
 void vdagent_wayland_clipboard_request(VDAgentWayland *w, guint sel_id, guint type)
 {
+    struct ext_data_control_offer_v1 *offer;
     const gchar *mime;
     GPtrArray *mimes;
     GBytes *bytes;
 
-    if (sel_id != VD_AGENT_CLIPBOARD_SELECTION_CLIPBOARD || w->current_offer == NULL)
+    if (sel_id >= VDAGENT_WAYLAND_N_SELECTIONS)
+        goto reply_none;
+    offer = w->current_offer[sel_id];
+    if (offer == NULL)
         goto reply_none;
 
-    mimes = offer_mimes(w->current_offer);
+    mimes = offer_mimes(offer);
     mime = mimes ? canonical_mime_for_type(type, mimes) : NULL;
     if (mime == NULL) {
         if (w->debug)
             syslog(LOG_DEBUG,
-                   "wayland: REQUEST type=%u not advertised by current offer",
-                   type);
+                   "wayland: REQUEST type=%u not advertised by current %s offer",
+                   type, sel_name(sel_id));
         goto reply_none;
     }
 
-    bytes = receive_offer(w, mime);
+    bytes = receive_offer(w, offer, mime);
     if (bytes == NULL)
         goto reply_none;
 
     gsize len;
     const guint8 *data = g_bytes_get_data(bytes, &len);
     if (w->debug)
-        syslog(LOG_DEBUG, "wayland: serving %zu bytes for type=%u (%s)",
-               len, type, mime);
+        syslog(LOG_DEBUG, "wayland: serving %zu bytes for %s type=%u (%s)",
+               len, sel_name(sel_id), type, mime);
     udscs_write(w->vdagentd, VDAGENTD_CLIPBOARD_DATA, sel_id, type,
                 data, (uint32_t)len);
     g_bytes_unref(bytes);

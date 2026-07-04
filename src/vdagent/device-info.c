@@ -176,7 +176,7 @@ static PciAddress* parse_pci_address_from_spice(char *input)
     PciAddress *address = pci_address_new();
     address->domain = domain;
     // now read all of the devices
-    for (int n = 0; ; n++) {
+    for (;;) {
         PciDevice *dev = g_new0(PciDevice, 1);
         char *next = strchr(pos + 1, '/');
 

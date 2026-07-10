@@ -123,7 +123,7 @@ static bool parse_pci_device(const char *bdf, const char *end, PciDevice *device
 // /sys/devices/pci0000:00/0000:00:02.0/drm/card0
 // or something like this if there is a pci bridge:
 // /sys/devices/pci0000:00/0000:00:03.0/0000:01:01.0/0000:02:03.0/virtio2/drm/card0
-static PciAddress* parse_pci_address_from_sysfs_path(const char* addr)
+static PciAddress* parse_pci_address_from_sysfs_path(char* addr)
 {
     char *pos = strstr(addr, "/pci");
     if (!pos) {

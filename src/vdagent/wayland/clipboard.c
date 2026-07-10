@@ -38,6 +38,12 @@
 #define MAX_CLIPBOARD_TYPES  32
 #define MAX_CLIPBOARD_BYTES  (64 * 1024 * 1024)
 
+/* A clipboard payload is capped at MAX_CLIPBOARD_BYTES in receive_offer(), so its
+   length always fits the uint32 size field of a udscs message. The length is cast
+   to uint32_t when forwarded, so keep the cap within UINT32_MAX or that cast would
+   silently truncate. */
+G_STATIC_ASSERT(MAX_CLIPBOARD_BYTES <= G_MAXUINT32);
+
 G_STATIC_ASSERT(VD_AGENT_CLIPBOARD_SELECTION_CLIPBOARD == 0);
 G_STATIC_ASSERT(VD_AGENT_CLIPBOARD_SELECTION_PRIMARY == 1);
 G_STATIC_ASSERT(VDAGENT_WAYLAND_N_SELECTIONS ==
@@ -534,6 +540,8 @@ void vdagent_wayland_clipboard_request(VDAgentWayland *w, guint sel_id, guint ty
     if (w->debug)
         syslog(LOG_DEBUG, "wayland: serving %zu bytes for %s type=%u (%s)",
                len, sel_name(sel_id), type, mime);
+    /* len <= MAX_CLIPBOARD_BYTES (receive_offer), kept within uint32 by the
+       static assert above. */
     udscs_write(w->vdagentd, VDAGENTD_CLIPBOARD_DATA, sel_id, type,
                 data, (uint32_t)len);
     g_bytes_unref(bytes);

@@ -21,6 +21,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,6 +38,10 @@
 
 #define MAX_CLIPBOARD_TYPES  32
 #define MAX_CLIPBOARD_BYTES  (64 * 1024 * 1024)
+
+/* Give up on an offer the selection owner never finishes delivering, so a stalled
+   or hostile clipboard owner cannot block the agent's main loop indefinitely. */
+#define CLIPBOARD_RECV_TIMEOUT_MS  5000
 
 G_STATIC_ASSERT(VD_AGENT_CLIPBOARD_SELECTION_CLIPBOARD == 0);
 G_STATIC_ASSERT(VD_AGENT_CLIPBOARD_SELECTION_PRIMARY == 1);
@@ -479,8 +484,38 @@ static GBytes *receive_offer(VDAgentWayland *w,
     wl_display_flush(w->display);
     close(fds[1]);
 
+    /* The selection owner is an arbitrary guest app that may grab the offer and
+       then never write or close. Read non-blocking and give up after an idle
+       stall, so a stalled or hostile owner cannot block this GMainLoop forever. */
+    if (fcntl(fds[0], F_SETFL, O_NONBLOCK) < 0)
+        syslog(LOG_WARNING, "wayland: O_NONBLOCK on offer pipe: %s", strerror(errno));
+
     buf = g_byte_array_new();
-    while ((n = read(fds[0], chunk, sizeof(chunk))) > 0) {
+    for (;;) {
+        struct pollfd pfd = { .fd = fds[0], .events = POLLIN };
+        int pr = poll(&pfd, 1, CLIPBOARD_RECV_TIMEOUT_MS);
+        if (pr < 0) {
+            if (errno == EINTR)
+                continue;
+            n = -1;
+            break;
+        }
+        if (pr == 0) {
+            syslog(LOG_WARNING, "wayland: offer for %s stalled for %d ms, abandoning",
+                   mime, CLIPBOARD_RECV_TIMEOUT_MS);
+            errno = ETIMEDOUT;
+            n = -1;
+            break;
+        }
+
+        n = read(fds[0], chunk, sizeof(chunk));
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+                continue;
+            break;
+        }
+        if (n == 0)
+            break;      /* EOF: owner finished writing */
         if (buf->len + (gsize)n > MAX_CLIPBOARD_BYTES) {
             syslog(LOG_WARNING, "wayland: offer for %s exceeds %u byte cap, truncating",
                    mime, MAX_CLIPBOARD_BYTES);

@@ -37,6 +37,9 @@
 
 #define MAX_CLIPBOARD_TYPES  32
 #define MAX_CLIPBOARD_BYTES  (64 * 1024 * 1024)
+/* Upper bound on mime types accepted per offer. Real apps advertise a handful;
+   this only stops a hostile or buggy peer from growing the list without limit. */
+#define MAX_CLIPBOARD_MIMES  256
 
 G_STATIC_ASSERT(VD_AGENT_CLIPBOARD_SELECTION_CLIPBOARD == 0);
 G_STATIC_ASSERT(VD_AGENT_CLIPBOARD_SELECTION_PRIMARY == 1);
@@ -120,7 +123,14 @@ static void offer_destroy_with_mimes(struct ext_data_control_offer_v1 *o)
 static void offer_offer(void *data, struct ext_data_control_offer_v1 *offer,
                         const char *mime_type)
 {
-    g_ptr_array_add((GPtrArray *)data, g_strdup(mime_type));
+    GPtrArray *mimes = data;
+
+    if (mimes->len >= MAX_CLIPBOARD_MIMES) {
+        syslog(LOG_DEBUG, "wayland: mime cap %d reached, dropping further offers",
+               MAX_CLIPBOARD_MIMES);
+        return;
+    }
+    g_ptr_array_add(mimes, g_strdup(mime_type));
 }
 
 static const struct ext_data_control_offer_v1_listener offer_listener = {

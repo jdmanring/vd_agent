@@ -26,6 +26,15 @@
 
 #include "vdagent-connection.h"
 
+/* Reject an oversized message body before allocating for it. handle_header()
+   returns an attacker-influenced size on the shared, world-writable udscs socket,
+   and a ~4 GiB 32-bit size would abort the process in g_malloc(). This is a sanity
+   limit, not a protocol maximum: it sits well above a realistic clipboard payload
+   and above a file-xfer data message (files are transferred in host-sized chunks,
+   not as one message), so it does not constrain normal clipboard or file transfer.
+   The virtio side caps its chunks separately. */
+#define VDAGENT_CONNECTION_MAX_DATA_SIZE  (256 * 1024 * 1024)
+
 typedef struct {
     GIOStream         *io_stream;
     gboolean           opening;
@@ -278,6 +287,14 @@ static void message_read_cb(GObject      *source_object,
             self, priv->header_buf);
 
         if (g_cancellable_is_cancelled(priv->cancellable)) {
+            goto unref;
+        }
+
+        if (data_size > VDAGENT_CONNECTION_MAX_DATA_SIZE) {
+            err = g_error_new(G_IO_ERROR, G_IO_ERROR_FAILED,
+                              "message body of %" G_GSIZE_FORMAT " bytes exceeds the %u byte limit",
+                              data_size, (guint)VDAGENT_CONNECTION_MAX_DATA_SIZE);
+            priv->error_cb(self, err);
             goto unref;
         }
 
